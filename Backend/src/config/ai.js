@@ -1,3 +1,5 @@
+const { requestConfiguredAI } = require('./aiProvider')
+
 const MAX_SYMPTOM_LENGTH = 2000
 
 const RESPONSE_SCHEMA = {
@@ -274,81 +276,36 @@ const isValidContract = (value) => {
   )
 }
 
-const extractResponseText = (body) => {
-  if (typeof body?.output_text === 'string') return body.output_text
-  const parts = []
-  for (const item of body?.output || []) {
-    if (item.type !== 'message') continue
-    for (const content of item.content || []) {
-      if (content.type === 'output_text' && typeof content.text === 'string')
-        parts.push(content.text)
-    }
-  }
-  return parts.join('')
-}
-
 const requestOpenAI = async ({
   symptoms,
   specialties,
   fetchImpl = globalThis.fetch,
-  apiKey = process.env.OPENAI_API_KEY,
-  model = process.env.OPENAI_MODEL,
-  baseUrl = process.env.OPENAI_BASE_URL,
-  timeoutMs = 12000
+  apiKey = null,
+  model = null,
+  baseUrl = null,
+  apiKey1 = process.env.GEMINI_API_KEY_1,
+  apiKey2 = process.env.GEMINI_API_KEY_2,
+  provider = process.env.AI_PROVIDER,
+  timeoutMs = 12000,
+  logger = console
 }) => {
-  if (!apiKey || !model || !baseUrl || typeof fetchImpl !== 'function')
-    throw new Error('OPENAI_UNAVAILABLE')
-  const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), timeoutMs)
-  try {
-    const response = await fetchImpl(
-      `${String(baseUrl).replace(/\/+$/, '')}/responses`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          'Content-Type': 'application/json'
-        },
-        signal: controller.signal,
-        body: JSON.stringify({
-          model,
-          input: [
-            {
-              role: 'system',
-              content:
-                'Bạn chỉ hỗ trợ định hướng chuyên khoa dựa trên triệu chứng/lý do khám. Nếu người dùng hỏi việc ngoài phạm vi, lịch khám, lịch trống, hóa đơn hoặc thanh toán, không giả vờ tra cứu; trả specialty và ID là null, hỏi người dùng mô tả triệu chứng hoặc hướng họ đến trang chức năng phù hợp nếu được chỉ dẫn. Không chẩn đoán, không nêu bệnh có thể mắc, không kê đơn hoặc liều thuốc. Chỉ chọn specialty đang hoạt động trong danh sách; điền đúng ID. Không yêu cầu tuổi, giới tính hay thông tin định danh trừ khi thật sự cần cho việc định hướng an toàn. Nếu thiếu thông tin cần thiết, urgency_level phải là null, booking_allowed phải false và đặt tối đa 3 câu hỏi cụ thể; không suy ra ROUTINE chỉ vì chưa nhận diện dấu hiệu cấp cứu. Có thể nêu specialty sơ bộ nếu có căn cứ, nhưng không đồng nghĩa được đặt lịch. follow_up_questions cũng có thể gồm câu hỏi bổ sung không bắt buộc; nếu mô tả đã đủ căn cứ, vẫn đặt booking_allowed=true và không hạ kết quả chỉ vì có câu hỏi phụ. Khi không phù hợp danh mục, specialty và ID phải là null. Trả lời ngắn gọn, lịch sự bằng tiếng Việt. EMERGENCY chỉ dùng cho dấu hiệu cấp cứu rõ; booking_allowed chỉ true khi đủ thông tin cần thiết, có chuyên khoa đang hoạt động được xác định và không phải cấp cứu. Nếu đầu vào gồm mô tả ban đầu, câu hỏi làm rõ trước đó và thông tin người dùng bổ sung, hãy đọc chúng như cùng một vấn đề sức khỏe; ghép từng câu trả lời với câu hỏi tương ứng, giữ lại các dữ kiện đã nêu và không hỏi lại thông tin đã được trả lời. Chỉ hỏi phần còn thiếu để định hướng an toàn, không tự suy ra dữ kiện chưa được cung cấp.'
-            },
-            {
-              role: 'user',
-              content: JSON.stringify({
-                symptoms,
-                active_specialties: specialties.map(({ id, name }) => ({
-                  id: Number(id),
-                  name
-                }))
-              })
-            }
-          ],
-          text: {
-            format: {
-              type: 'json_schema',
-              name: 'symptom_triage',
-              strict: true,
-              schema: RESPONSE_SCHEMA
-            }
-          },
-          max_output_tokens: 900
-        })
-      }
-    )
-    if (!response.ok) throw new Error(`OPENAI_HTTP_${response.status}`)
-    const body = await response.json()
-    const raw = extractResponseText(body)
-    if (!raw) throw new Error('OPENAI_EMPTY_RESPONSE')
-    return JSON.parse(raw)
-  } finally {
-    clearTimeout(timeout)
-  }
+  const configuredProvider = String(provider || '').toLowerCase() === 'gemini' ? 'gemini' : 'responses'
+  return requestConfiguredAI({
+    systemPrompt: 'Bạn chỉ hỗ trợ định hướng chuyên khoa dựa trên triệu chứng/lý do khám. Nếu người dùng hỏi việc ngoài phạm vi, lịch khám, lịch trống, hóa đơn hoặc thanh toán, không giả vờ tra cứu; trả specialty và ID là null, hỏi người dùng mô tả triệu chứng hoặc hướng họ đến trang chức năng phù hợp nếu được chỉ dẫn. Không chẩn đoán, không nêu bệnh có thể mắc, không kê đơn hoặc liều thuốc. Chỉ chọn specialty đang hoạt động trong danh sách; điền đúng ID. Không yêu cầu tuổi, giới tính hay thông tin định danh trừ khi thật sự cần cho việc định hướng an toàn. Nếu thiếu thông tin cần thiết, urgency_level phải là null, booking_allowed phải false và đặt tối đa 3 câu hỏi cụ thể; không suy ra ROUTINE chỉ vì chưa nhận diện dấu hiệu cấp cứu. Có thể nêu specialty sơ bộ nếu có căn cứ, nhưng không đồng nghĩa được đặt lịch. follow_up_questions cũng có thể gồm câu hỏi bổ sung không bắt buộc; nếu mô tả đã đủ căn cứ, vẫn đặt booking_allowed=true và không hạ kết quả chỉ vì có câu hỏi phụ. Khi không phù hợp danh mục, specialty và ID phải là null. Trả lời ngắn gọn, lịch sự bằng tiếng Việt. EMERGENCY chỉ dùng cho dấu hiệu cấp cứu rõ; booking_allowed chỉ true khi đủ thông tin cần thiết, có chuyên khoa đang hoạt động được xác định và không phải cấp cứu. Nếu đầu vào gồm mô tả ban đầu, câu hỏi làm rõ trước đó và thông tin người dùng bổ sung, hãy đọc chúng như cùng một vấn đề sức khỏe; ghép từng câu trả lời với câu hỏi tương ứng, giữ lại các dữ kiện đã nêu và không hỏi lại thông tin đã được trả lời. Chỉ hỏi phần còn thiếu để định hướng an toàn, không tự suy ra dữ kiện chưa được cung cấp.',
+    userPrompt: JSON.stringify({ symptoms, active_specialties: specialties.map(({ id, name }) => ({ id: Number(id), name })) }),
+    schema: RESPONSE_SCHEMA,
+    schemaName: 'symptom_triage',
+    maxOutputTokens: 900,
+    fetchImpl,
+    provider: configuredProvider,
+    apiKey: configuredProvider === 'gemini' ? null : apiKey,
+    model: configuredProvider === 'gemini' ? (model || process.env.GEMINI_MODEL) : model,
+    baseUrl: configuredProvider === 'gemini' ? (baseUrl || process.env.GEMINI_BASE_URL) : baseUrl,
+    apiKey1,
+    apiKey2,
+    timeoutMs,
+    logger
+  })
 }
 
 const validateAndNormalizeAIResult = (candidate, specialties) => {
@@ -427,10 +384,10 @@ const validateAndNormalizeAIResult = (candidate, specialties) => {
 
 const getFallbackReason = (error) => {
   if (error?.name === 'AbortError') return 'timeout'
-  if (error?.message === 'OPENAI_UNAVAILABLE') return 'configuration_missing'
+  if (error?.message === 'AI_CONFIGURATION_MISSING') return 'configuration_missing'
   if (error instanceof SyntaxError) return 'invalid_json'
   const status = String(error?.message || '').match(
-    /^OPENAI_HTTP_(\d{3})$/
+    /^(?:OPENAI|RESPONSES|GEMINI)_HTTP_(\d{3})$/
   )?.[1]
   if (status) return `provider_http_${status}`
   return 'provider_error'

@@ -1,5 +1,6 @@
 const { pool } = require('../config/db');
 const { isEmergency, isVagueSkinConcern } = require('../config/ai');
+const { requestConfiguredAI } = require('../config/aiProvider');
 
 const MAX_QUESTION_LENGTH = 2000;
 const SEARCH_STOP_WORDS = new Set([
@@ -44,55 +45,37 @@ const SERVICE_SELECTION_SCHEMA = {
   required: ['service_id', 'clarification_required']
 };
 
-const extractResponseText = (body) => {
-  if (typeof body?.output_text === 'string') return body.output_text;
-  for (const item of body?.output || []) {
-    if (item.type !== 'message') continue;
-    const content = item.content?.find((part) => part.type === 'output_text' && typeof part.text === 'string');
-    if (content) return content.text;
-  }
-  return '';
-};
-
 const requestServiceSelection = async ({
   question,
   candidates,
   specialtyHint = null,
   fetchImpl = globalThis.fetch,
-  apiKey = process.env.OPENAI_API_KEY,
-  model = process.env.OPENAI_MODEL,
-  baseUrl = process.env.OPENAI_BASE_URL,
-  timeoutMs = 10000
+  apiKey = null,
+  model = null,
+  baseUrl = null,
+  apiKey1 = process.env.GEMINI_API_KEY_1,
+  apiKey2 = process.env.GEMINI_API_KEY_2,
+  provider = process.env.AI_PROVIDER,
+  timeoutMs = 12000,
+  logger = console
 }) => {
-  if (!apiKey || !model || !baseUrl || typeof fetchImpl !== 'function') throw new Error('SERVICE_SELECTOR_UNAVAILABLE');
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const response = await fetchImpl(`${String(baseUrl).replace(/\/+$/, '')}/responses`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-      signal: controller.signal,
-      body: JSON.stringify({
-        model,
-        input: [
-          {
-            role: 'system',
-            content: 'Bạn chỉ chọn dịch vụ phù hợp nhất từ toàn bộ danh sách dịch vụ đang hoạt động do hệ thống cung cấp. Dựa trên câu hỏi, tên, mô tả, chuyên khoa và search_keywords do phòng khám quản lý. Gợi ý chuyên khoa (nếu có) chỉ là thông tin hỗ trợ xếp hạng, tuyệt đối không loại ứng viên thuộc chuyên khoa khác. Từ khóa chỉ giúp định hướng tới dịch vụ khám, không chứng minh phòng khám có xét nghiệm, nội soi, siêu âm, điều trị hay kỹ thuật riêng; chỉ xác nhận kỹ thuật nếu tên hoặc mô tả dịch vụ nêu rõ. Nếu khách nói về trẻ em thì ưu tiên dịch vụ nhi khoa khi phù hợp; nếu đối tượng hoặc nhu cầu chưa rõ thì trả null và yêu cầu làm rõ. Chỉ trả service_id đúng bằng một ID trong danh sách hoặc null. Không tự tạo, sửa tên dịch vụ, chuyên khoa hay dữ liệu. Nếu không đủ căn cứ hoặc có nhiều dịch vụ ngang mức phù hợp, trả service_id null và clarification_required true. Không chẩn đoán, không nêu bệnh có thể mắc, không kê thuốc hoặc liều. Không suy diễn bác sĩ, giá, ảnh hay liên hệ.'
-          },
-          { role: 'user', content: JSON.stringify({ question, specialty_hint: specialtyHint, active_services: candidates }) }
-        ],
-        text: { format: { type: 'json_schema', name: 'service_selection', strict: true, schema: SERVICE_SELECTION_SCHEMA } },
-        max_output_tokens: 180
-      })
-    });
-    if (!response.ok) throw new Error(`SERVICE_SELECTOR_HTTP_${response.status}`);
-    const body = await response.json();
-    const raw = extractResponseText(body);
-    if (!raw) throw new Error('SERVICE_SELECTOR_EMPTY_RESPONSE');
-    return JSON.parse(raw);
-  } finally {
-    clearTimeout(timeout);
-  }
+  const selectedProvider = String(provider || '').toLowerCase() === 'gemini' ? 'gemini' : 'responses';
+  return requestConfiguredAI({
+    systemPrompt: 'Bạn chỉ chọn dịch vụ phù hợp nhất từ toàn bộ danh sách dịch vụ đang hoạt động do hệ thống cung cấp. Dựa trên câu hỏi, tên, mô tả, chuyên khoa và search_keywords do phòng khám quản lý. Gợi ý chuyên khoa (nếu có) chỉ là thông tin hỗ trợ xếp hạng, tuyệt đối không loại ứng viên thuộc chuyên khoa khác. Từ khóa chỉ giúp định hướng tới dịch vụ khám, không chứng minh phòng khám có xét nghiệm, nội soi, siêu âm, điều trị hay kỹ thuật riêng; chỉ xác nhận kỹ thuật nếu tên hoặc mô tả dịch vụ nêu rõ. Nếu khách nói về trẻ em thì ưu tiên dịch vụ nhi khoa khi phù hợp; nếu đối tượng hoặc nhu cầu chưa rõ thì trả null và yêu cầu làm rõ. Chỉ trả service_id đúng bằng một ID trong danh sách hoặc null. Không tự tạo, sửa tên dịch vụ, chuyên khoa hay dữ liệu. Nếu không đủ căn cứ hoặc có nhiều dịch vụ ngang mức phù hợp, trả service_id null và clarification_required true. Không chẩn đoán, không nêu bệnh có thể mắc, không kê thuốc hoặc liều. Không suy diễn bác sĩ, giá, ảnh hay liên hệ.',
+    userPrompt: JSON.stringify({ question, specialty_hint: specialtyHint, active_services: candidates }),
+    schema: SERVICE_SELECTION_SCHEMA,
+    schemaName: 'service_selection',
+    maxOutputTokens: 180,
+    fetchImpl,
+    provider: selectedProvider,
+    apiKey: selectedProvider === 'gemini' ? null : apiKey,
+    model: selectedProvider === 'gemini' ? (model || process.env.GEMINI_MODEL) : model,
+    baseUrl: selectedProvider === 'gemini' ? (baseUrl || process.env.GEMINI_BASE_URL) : baseUrl,
+    apiKey1,
+    apiKey2,
+    timeoutMs,
+    logger
+  });
 };
 
 const isValidServiceSelection = (selection, candidateIds) => Boolean(

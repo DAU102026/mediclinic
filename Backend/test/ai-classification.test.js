@@ -1,6 +1,5 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createServer } = require('node:http');
 const {
   classifyByRules,
   createSymptomClassifier,
@@ -300,7 +299,7 @@ test('Responses API request dùng model/config và JSON Schema; không cần g�
   const result = makeCandidate();
   const response = await requestOpenAI({
     symptoms: 'ngứa da', specialties, apiKey: 'test-only-key', model: 'test-selected-model', baseUrl: 'https://provider.example/v1',
-    fetchImpl: async (url, options) => {
+    provider: 'responses', logger: {}, fetchImpl: async (url, options) => {
       captured = { url, options, body: JSON.parse(options.body) };
       return { ok: true, json: async () => ({ output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify(result) }] }] }) };
     }
@@ -313,52 +312,277 @@ test('Responses API request dùng model/config và JSON Schema; không cần g�
   assert.deepEqual(response, result);
 });
 
-test('provider giả lập local trả HTTP 503 hoặc timeout thì Backend fallback RULE_BASED', async (t) => {
-  const runAgainstLocalProvider = async ({ statusCode = null, delayMs = 0, timeoutMs = 500 }) => {
-    const server = createServer((_request, response) => {
-      if (statusCode) {
-        response.writeHead(statusCode, { 'Content-Type': 'application/json' });
-        response.end('{"error":"simulated provider failure"}');
-        return;
-      }
-      setTimeout(() => {
-        if (!response.destroyed) {
-          response.writeHead(200, { 'Content-Type': 'application/json' });
-          response.end('{"output_text":"{}"}');
-        }
-      }, delayMs);
-    });
-    await new Promise((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(0, '127.0.0.1', resolve);
-    });
-    const address = server.address();
-    try {
-      const classifier = createSymptomClassifier({
-        provider: (args) => requestOpenAI({
-          ...args,
-          apiKey: 'local-test-only',
-          model: 'local-test-model',
-          baseUrl: `http://127.0.0.1:${address.port}/v1`,
-          timeoutMs
-        }),
-        logger: {}
-      });
-      return await classifier('Tôi bị ngứa da và nổi mẩn đỏ ở cánh tay.', specialties);
-    } finally {
-      server.closeAllConnections?.();
-      await new Promise((resolve) => server.close(resolve));
+test('Gemini generateContent gọi đúng URL, gửi schema JSON và ghi usage an toàn', async () => {
+  let captured;
+  const logs = [];
+  const expected = makeCandidate();
+  const result = await requestOpenAI({
+    symptoms: 'ngứa da', specialties, provider: 'gemini',
+    apiKey1: 'gemini-test-key-one', model: 'gemini-3.5-flash-lite',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta', logger: { info: (line) => logs.push(line) },
+    fetchImpl: async (url, options) => {
+      captured = { url, options, body: JSON.parse(options.body) };
+      return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({
+        candidates: [{ content: { parts: [{ text: JSON.stringify(expected) }] } }],
+        usageMetadata: { promptTokenCount: 41, candidatesTokenCount: 25, thoughtsTokenCount: 7, totalTokenCount: 73 }
+      }) };
     }
+  });
+  assert.equal(captured.url, 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent');
+  assert.equal(captured.options.headers['x-goog-api-key'], 'gemini-test-key-one');
+  assert.equal(captured.options.headers.Authorization, undefined);
+  assert.equal(captured.body.generationConfig.responseMimeType, 'application/json');
+  assert.equal(captured.body.generationConfig.responseSchema.properties.specialty_id.nullable, true);
+  assert.deepEqual(result, expected);
+  assert.match(logs[0], /"provider":"gemini"/);
+  assert.match(logs[0], /"key":"Key 1"/);
+  assert.match(logs[0], /"input_tokens":41/);
+  assert.match(logs[0], /"output_tokens":25/);
+  assert.match(logs[0], /"thinking_tokens":7/);
+  assert.match(logs[0], /"total_tokens":73/);
+  assert.doesNotMatch(logs.join(' '), /gemini-test-key-one/);
+});
+
+test('AI_PROVIDER=gemini đọc GEMINI_* từ môi trường và chọn generateContent', async () => {
+  const names = ['AI_PROVIDER', 'GEMINI_BASE_URL', 'GEMINI_MODEL', 'GEMINI_API_KEY_1', 'GEMINI_API_KEY_2'];
+  const previous = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  Object.assign(process.env, {
+    AI_PROVIDER: 'gemini',
+    GEMINI_BASE_URL: 'https://env-gemini.mock/v1beta',
+    GEMINI_MODEL: 'env-selected-model',
+    GEMINI_API_KEY_1: 'env-gemini-key-1',
+    GEMINI_API_KEY_2: ''
+  });
+  try {
+    let capturedUrl;
+    let capturedKey;
+    await requestOpenAI({
+      symptoms: 'ngứa da', specialties, logger: {},
+      fetchImpl: async (url, options) => {
+        capturedUrl = url;
+        capturedKey = options.headers['x-goog-api-key'];
+        return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ candidates: [{ content: { parts: [{ text: JSON.stringify(makeCandidate()) }] } }] }) };
+      }
+    });
+    assert.equal(capturedUrl, 'https://env-gemini.mock/v1beta/models/env-selected-model:generateContent');
+    assert.equal(capturedKey, 'env-gemini-key-1');
+  } finally {
+    for (const name of names) {
+      if (previous[name] === undefined) delete process.env[name];
+      else process.env[name] = previous[name];
+    }
+  }
+});
+
+test('chatbot dùng response Gemini giả lập với dữ liệu test và giữ contract API', async () => {
+  let receivedPath;
+  let receivedKey;
+  let requestPayload;
+  const logs = [];
+  const classifier = createSymptomClassifier({
+    provider: (args) => requestOpenAI({ ...args, provider: 'gemini', apiKey1: 'local-fake-key', model: 'gemini-3.5-flash-lite', baseUrl: 'https://gemini.mock/v1beta', logger: { info: (line) => logs.push(line) }, fetchImpl: async (url, options) => {
+      receivedPath = url;
+      receivedKey = options.headers['x-goog-api-key'];
+      requestPayload = JSON.parse(options.body);
+      return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({
+        candidates: [{ content: { parts: [{ text: JSON.stringify(makeCandidate()) }] } }],
+        usageMetadata: { promptTokenCount: 19, candidatesTokenCount: 12, thoughtsTokenCount: 3, totalTokenCount: 34 }
+      }) };
+    } }), logger: {}
+  });
+  const result = await classifier('Tôi bị ngứa da và nổi mẩn đỏ ở cánh tay.', specialties);
+  assert.equal(receivedPath, 'https://gemini.mock/v1beta/models/gemini-3.5-flash-lite:generateContent');
+  assert.equal(receivedKey, 'local-fake-key');
+  assert.equal(requestPayload.contents[0].role, 'user');
+  assert.equal(result.recommendation_source, 'AI');
+  assert.equal(result.assessment_status, 'ASSESSED');
+  assert.equal(result.specialty_id, 9);
+  assert.match(logs[0], /"http_status":200/);
+  assert.match(logs[0], /"total_tokens":34/);
+});
+
+test('API chatbot giữ nguyên JSON frontend khi Gemini giả lập trả kết quả', async () => {
+  const classify = createSymptomClassifier({
+    provider: (args) => requestOpenAI({ ...args, provider: 'gemini', apiKey1: 'fake-key', model: 'fake-model', baseUrl: 'https://gemini.mock/v1beta', logger: {}, fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      json: async () => ({ candidates: [{ content: { parts: [{ text: JSON.stringify(makeCandidate()) }] } }] })
+    }) }),
+    logger: {}
+  });
+  const controller = createAIController({ db: { query: async () => [specialties] }, classify });
+  const response = { statusCode: null, body: null, status(code) { this.statusCode = code; return this; }, json(value) { this.body = value; return this; } };
+  await controller.classifySymptom({ body: { symptoms: 'ngứa da' } }, response, (error) => { throw error; });
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.body.data.recommendation_source, 'AI');
+  assert.equal(response.body.data.assessment_status, 'ASSESSED');
+  assert.equal(response.body.data.booking_allowed, true);
+  assert.deepEqual(Object.keys(response.body.data).sort(), [
+    'assessment_status', 'booking_allowed', 'disclaimer', 'follow_up_questions', 'initial_advice',
+    'predicted_specialty', 'recommendation_source', 'specialty_id', 'urgency_level', 'urgency_text'
+  ].sort());
+});
+
+test('Gemini Key 2 is used only after the primary key is rejected', async () => {
+  const headers = [];
+  const logs = [];
+  const result = await requestOpenAI({
+    symptoms: 'ngứa da', specialties, provider: 'gemini', apiKey1: 'bad-key', apiKey2: 'backup-key',
+    model: 'mock-gemini-model', baseUrl: 'https://gemini.example/v1beta', logger: { info: (line) => logs.push(line) },
+    fetchImpl: async (_url, options) => {
+      headers.push(options.headers['x-goog-api-key']);
+      if (headers.length === 1) return { ok: false, status: 401, headers: { get: () => null }, json: async () => ({ error: { message: 'invalid API key' } }) };
+      return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ candidates: [{ content: { parts: [{ text: JSON.stringify(makeCandidate()) }] } }] }) };
+    }
+  });
+  assert.deepEqual(headers, ['bad-key', 'backup-key']);
+  assert.equal(result.predicted_specialty, 'Da liễu');
+  assert.match(logs[0], /"key":"Key 1"/);
+  assert.match(logs[1], /"key":"Key 2"/);
+  assert.doesNotMatch(logs.join(' '), /bad-key|backup-key/);
+});
+
+test('Gemini 403 rotates only when the provider identifies an invalid API key', async () => {
+  let calls = 0;
+  const result = await requestOpenAI({
+    symptoms: 'ngứa da', specialties, provider: 'gemini', apiKey1: 'revoked-key', apiKey2: 'backup-key',
+    model: 'mock-model', baseUrl: 'https://gemini.example/v1beta', logger: {},
+    fetchImpl: async () => {
+      calls += 1;
+      if (calls === 1) return { ok: false, status: 403, headers: { get: () => null }, json: async () => ({ error: { status: 'PERMISSION_DENIED', message: 'API key not valid. Please pass a valid API key.' } }) };
+      return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ candidates: [{ content: { parts: [{ text: JSON.stringify(makeCandidate()) }] } }] }) };
+    }
+  });
+  assert.equal(calls, 2);
+  assert.equal(result.predicted_specialty, 'Da liễu');
+});
+
+test('Gemini never rotates keys on quota 429; only a transient 429 retries once', async () => {
+  let quotaCalls = 0;
+  await assert.rejects(() => requestOpenAI({
+    symptoms: 'ngứa da', specialties, provider: 'gemini', apiKey1: 'primary', apiKey2: 'backup',
+    model: 'mock-model', baseUrl: 'https://gemini.example/v1beta', logger: {},
+    fetchImpl: async () => { quotaCalls += 1; return { ok: false, status: 429, headers: { get: () => null }, json: async () => ({ error: { status: 'RESOURCE_EXHAUSTED', message: 'Quota exceeded for requests per day' } }) }; }
+  }), /GEMINI_HTTP_429/);
+  assert.equal(quotaCalls, 1);
+
+  let transientCalls = 0;
+  const result = await requestOpenAI({
+    symptoms: 'ngứa da', specialties, provider: 'gemini', apiKey1: 'primary', apiKey2: 'backup',
+    model: 'mock-model', baseUrl: 'https://gemini.example/v1beta', logger: {},
+    fetchImpl: async () => {
+      transientCalls += 1;
+      if (transientCalls === 1) return { ok: false, status: 429, headers: { get: () => '0' }, json: async () => ({ error: { message: 'Temporary rate limit, retry after' } }) };
+      return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ candidates: [{ content: { parts: [{ text: JSON.stringify(makeCandidate()) }] } }] }) };
+    }
+  });
+  assert.equal(transientCalls, 2);
+  assert.equal(result.predicted_specialty, 'Da liễu');
+
+  let longBackoffCalls = 0;
+  await assert.rejects(() => requestOpenAI({
+    symptoms: 'ngứa da', specialties, provider: 'gemini', apiKey1: 'primary', apiKey2: 'backup',
+    model: 'mock-model', baseUrl: 'https://gemini.example/v1beta', logger: {},
+    fetchImpl: async () => { longBackoffCalls += 1; return { ok: false, status: 429, headers: { get: () => '10' }, json: async () => ({ error: { message: 'Temporary rate limit' } }) }; }
+  }), /GEMINI_HTTP_429/);
+  assert.equal(longBackoffCalls, 1, 'do not retry before a long Retry-After window');
+});
+
+test('Gemini 403/404 do not rotate keys; 500/503 and timeout have bounded retry then fallback', async () => {
+  for (const status of [403, 404]) {
+    let calls = 0;
+    await assert.rejects(() => requestOpenAI({
+      symptoms: 'ngứa da', specialties, provider: 'gemini', apiKey1: 'primary', apiKey2: 'backup',
+      model: 'mock-model', baseUrl: 'https://gemini.example/v1beta', logger: {},
+      fetchImpl: async () => { calls += 1; return { ok: false, status, headers: { get: () => null }, json: async () => ({ error: { message: 'permission or model error' } }) }; }
+    }), new RegExp(`GEMINI_HTTP_${status}`));
+    assert.equal(calls, 1, `status ${status} must not cause key rotation or retry`);
+  }
+  for (const status of [500, 503]) {
+    let calls = 0;
+    const logs = [];
+    const logger = { info: (line) => logs.push(line) };
+    const result = await createSymptomClassifier({
+      provider: (args) => requestOpenAI({ ...args, provider: 'gemini', apiKey1: 'primary', model: 'mock-model', baseUrl: 'https://gemini.example/v1beta', logger, fetchImpl: async () => {
+        calls += 1;
+        return { ok: false, status, headers: { get: () => null }, json: async () => ({ error: { message: 'temporary provider error' } }) };
+      } }), logger: {}
+    })('ngứa da và nổi mẩn đỏ', specialties);
+    assert.equal(calls, 2, `status ${status} should retry once`);
+    assert.equal(result.recommendation_source, 'RULE_BASED');
+    assert.ok(logs.some((line) => line.includes(`"http_status":${status}`)));
+    assert.ok(logs.some((line) => line.includes(`"fallback_reason":"provider_http_${status}"`)));
+  }
+
+  let timeoutCalls = 0;
+  const timeoutLogs = [];
+  const timedOut = await createSymptomClassifier({
+    provider: (args) => requestOpenAI({ ...args, provider: 'gemini', apiKey1: 'primary', model: 'mock-model', baseUrl: 'https://gemini.example/v1beta', timeoutMs: 15, logger: { info: (line) => timeoutLogs.push(line) }, fetchImpl: (_url, { signal }) => new Promise((_resolve, reject) => {
+      timeoutCalls += 1;
+      signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true });
+    }) }), logger: {}
+  })('ngứa da và nổi mẩn đỏ', specialties);
+  assert.equal(timeoutCalls, 1, 'timeout aborts the provider call and falls back without spending another timeout window');
+  assert.equal(timedOut.recommendation_source, 'RULE_BASED');
+  assert.ok(timeoutLogs.some((line) => line.includes('"fallback_reason":"timeout"')));
+});
+
+test('provider giả lập trả HTTP 503 hoặc timeout thì Backend fallback RULE_BASED', async () => {
+  const runAgainstMockProvider = async ({ statusCode = null, timeoutMs = 500 }) => {
+    const logs = [];
+    const classifier = createSymptomClassifier({
+      provider: (args) => requestOpenAI({ ...args, provider: 'responses', apiKey: 'local-test-only', model: 'local-test-model', baseUrl: 'https://provider.mock/v1', timeoutMs, logger: { info: (line) => logs.push(line) }, fetchImpl: async (_url, { signal }) => {
+        if (statusCode) return { ok: false, status: statusCode, headers: { get: () => null }, json: async () => ({ error: { message: 'simulated provider failure' } }) };
+        return new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(Object.assign(new Error('simulated timeout'), { name: 'AbortError' })), { once: true }));
+      } }), logger: {}
+    });
+    return { result: await classifier('Tôi bị ngứa da và nổi mẩn đỏ ở cánh tay.', specialties), logs };
   };
 
-  const unavailable = await runAgainstLocalProvider({ statusCode: 503 });
+  const { result: unavailable, logs: unavailableLogs } = await runAgainstMockProvider({ statusCode: 503 });
   assert.equal(unavailable.recommendation_source, 'RULE_BASED');
   assert.equal(unavailable.specialty_id, 9);
   assert.equal(unavailable.booking_allowed, true);
+  assert.ok(unavailableLogs.some((line) => line.includes('"http_status":503')));
 
-  const timedOut = await runAgainstLocalProvider({ delayMs: 100, timeoutMs: 20 });
+  const { result: timedOut, logs: timeoutLogs } = await runAgainstMockProvider({ timeoutMs: 20 });
   assert.equal(timedOut.recommendation_source, 'RULE_BASED');
   assert.equal(timedOut.specialty_id, 9);
+  assert.ok(timeoutLogs.some((line) => line.includes('"fallback_reason":"timeout"')));
+});
+
+test('retry 503 không kéo dài tổng thời gian AI vượt timeout đã cấu hình', async () => {
+  let calls = 0;
+  const startedAt = Date.now();
+  const result = await createSymptomClassifier({
+    provider: (args) => requestOpenAI({ ...args, provider: 'responses', apiKey: 'fake-key', model: 'fake-model', baseUrl: 'https://provider.mock/v1', timeoutMs: 400, logger: {}, fetchImpl: async (_url, { signal }) => {
+      calls += 1;
+      if (calls === 1) return { ok: false, status: 503, headers: { get: () => null }, json: async () => ({ error: { message: 'temporary unavailable' } }) };
+      return new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true }));
+    } }), logger: {}
+  })('Tôi bị ngứa da và nổi mẩn đỏ ở cánh tay.', specialties);
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(calls, 2);
+  assert.equal(result.recommendation_source, 'RULE_BASED');
+  assert.ok(elapsedMs < 550, `elapsed ${elapsedMs}ms should stay within the 400ms request budget plus scheduling tolerance`);
+});
+
+test('default 12 giây chủ động hủy provider và chuyển sang Rule-Based', async () => {
+  let aborted = false;
+  const startedAt = Date.now();
+  const result = await createSymptomClassifier({
+    provider: (args) => requestOpenAI({ ...args, provider: 'gemini', apiKey1: 'fake-key', model: 'fake-model', baseUrl: 'https://provider.mock/v1beta', logger: {}, fetchImpl: (_url, { signal }) => new Promise((_resolve, reject) => {
+      signal.addEventListener('abort', () => {
+        aborted = true;
+        reject(Object.assign(new Error('simulated abort'), { name: 'AbortError' }));
+      }, { once: true });
+    }) }), logger: {}
+  })('Tôi bị ngứa da và nổi mẩn đỏ ở cánh tay.', specialties);
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(aborted, true);
+  assert.equal(result.recommendation_source, 'RULE_BASED');
+  assert.ok(elapsedMs >= 11900 && elapsedMs < 13000, `expected approximately 12,000ms; actual ${elapsedMs}ms`);
 });
 
 test('public guest API accepts symptom and existing per-IP quota is enforced', async () => {

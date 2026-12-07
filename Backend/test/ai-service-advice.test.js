@@ -323,7 +323,7 @@ test('Responses provider uses configured model and sends only the constrained ca
     question: 'răng tôi nhức',
     candidates: [{ service_id: 7, name: 'Khám răng', description: 'Mô tả', specialty: 'Răng Hàm Mặt', search_keywords: 'đau răng' }],
     apiKey: 'mock-key', baseUrl: 'https://mock-provider.invalid/v1', model: 'mock-model',
-    fetchImpl: async (url, options) => {
+    provider: 'responses', logger: {}, fetchImpl: async (url, options) => {
       assert.equal(url, 'https://mock-provider.invalid/v1/responses');
       assert.equal(options.headers.Authorization, 'Bearer mock-key');
       requestBody = JSON.parse(options.body);
@@ -335,6 +335,23 @@ test('Responses provider uses configured model and sends only the constrained ca
   assert.deepEqual(requestBody.text.format.schema, SERVICE_SELECTION_SCHEMA);
   const sent = JSON.parse(requestBody.input[1].content);
   assert.deepEqual(Object.keys(sent.active_services[0]).sort(), ['description', 'name', 'search_keywords', 'service_id', 'specialty']);
+});
+
+test('service selector supports direct Gemini generateContent without /responses suffix', async () => {
+  let request;
+  const result = await requestServiceSelection({
+    question: 'răng tôi nhức',
+    candidates: [{ service_id: 7, name: 'Khám răng', description: 'Mô tả', specialty: 'Răng Hàm Mặt', search_keywords: 'đau răng' }],
+    provider: 'gemini', apiKey1: 'mock-gemini-key', model: 'gemini-3.5-flash-lite', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', logger: {},
+    fetchImpl: async (url, options) => {
+      request = { url, options, body: JSON.parse(options.body) };
+      return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ candidates: [{ content: { parts: [{ text: JSON.stringify({ service_id: 7, clarification_required: false }) }] } }] }) };
+    }
+  });
+  assert.equal(request.url, 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent');
+  assert.equal(request.options.headers['x-goog-api-key'], 'mock-gemini-key');
+  assert.equal(request.body.generationConfig.responseMimeType, 'application/json');
+  assert.equal(result.service_id, 7);
 });
 
 test('fallback uses real service name and description; inactive catalog rows are excluded by query', async () => {

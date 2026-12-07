@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import axiosClient from '../../api/axiosClient';
 import { socket } from '../../api/socket';
 import { useAuth } from '../../context/AuthContext';
-import { QrCode, Banknote, Copy, CheckCircle2, X, Loader2, Check, RefreshCw } from 'lucide-react';
+import { QrCode, Banknote, Copy, CheckCircle2, X, Loader2, Check, RefreshCw, AlertTriangle } from 'lucide-react';
 
 const money = (value) => `${Number(value || 0).toLocaleString('vi-VN')} ₫`;
 
@@ -174,6 +174,10 @@ const PaymentModal = ({ isOpen, onClose, appointmentId, patientName, amount, onS
           {qrLoading && !qrData && <div role="status" className="flex items-center gap-2 rounded-lg bg-slate-50 p-4 text-sm text-slate-600"><Loader2 className="h-4 w-4 animate-spin" />Đang tải thông tin thanh toán…</div>}
           {qrError && <div role="alert" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">{qrError}</div>}
           {isMedicinePayment && !hasLockedMethod && !qrData && !qrLoading && !qrError && <div className="rounded-xl border border-sky-200 bg-sky-50 p-4"><p className="text-sm text-sky-900">Tạo mã QR cho đúng số tiền thuốc còn thiếu. Phương thức được ghi nhận khi mã QR được tạo. Bạn có thể chọn cách khác ở thanh phương thức phía trên trước bước này.</p><button type="button" onClick={() => reloadQrRef.current?.()} className="mt-3 inline-flex min-h-11 items-center gap-2 rounded-lg bg-sky-700 px-4 py-2 text-sm font-bold text-white hover:bg-sky-800"><QrCode className="h-4 w-4" />Tạo mã QR thanh toán</button></div>}
+          {qrData && qrUrl && <div role="note" className="flex items-start gap-2.5 rounded-lg border border-red-200 bg-red-50 p-3 text-sm font-bold leading-5 text-red-800 sm:p-4">
+            <AlertTriangle aria-hidden="true" className="mt-0.5 h-5 w-5 shrink-0 text-red-600" />
+            <p>Website đồ án tốt nghiệp, không phải cơ sở y tế. Mã QR là thanh toán thật, vui lòng không chuyển tiền.</p>
+          </div>}
           {qrData && <div className="grid gap-4 rounded-xl border border-slate-200 bg-slate-50 p-4 sm:grid-cols-[180px_1fr]">
             <div className="flex flex-col items-center gap-2">{qrUrl ? <img src={qrUrl} alt="QR chuyển khoản" className="h-44 w-44 rounded-lg border bg-white object-contain" onError={(event) => { event.currentTarget.style.display = 'none'; }} /> : <div className="flex h-44 w-44 items-center justify-center rounded-lg bg-white text-sm text-slate-500">Không có QR</div>}<span className="text-xs text-slate-500">Số tiền QR: {money(qrData.amount)} · lấy từ máy chủ</span></div>
             <div className="min-w-0 space-y-2 text-sm"><p className="break-words"><span className="text-slate-500">Ngân hàng:</span> <strong>{bankName}</strong></p><p className="break-words"><span className="text-slate-500">Số tài khoản:</span> <strong>{accountNumber}</strong></p><p className="break-words"><span className="text-slate-500">Chủ tài khoản:</span> <strong>{accountName}</strong></p><div className="flex min-w-0 flex-wrap items-start gap-2 rounded-lg bg-white p-2"><span className="shrink-0 text-slate-500">Nội dung:</span><strong className="min-w-0 flex-1 break-all font-mono">{transferContent}</strong><button type="button" className="min-h-8 min-w-8 shrink-0 rounded-md" aria-label="Sao chép nội dung" onClick={() => handleCopy(transferContent, 'content')}>{copiedField === 'content' ? <Check className="h-4 w-4 text-emerald-600" /> : <Copy className="h-4 w-4" />}</button></div></div>
